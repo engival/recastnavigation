@@ -895,6 +895,124 @@ int dtNavMesh::queryPolygonsInTile(const dtMeshTile* tile, const float* qmin, co
 	}
 }
 
+/// Sets a tile's section pointers into its data block, which starts with a dtMeshHeader.
+void dtNavMesh::patchTilePointers(dtMeshTile* tile, unsigned char* data) const
+{
+	const dtMeshHeader* header = (const dtMeshHeader*)data;
+	const int headerSize = dtAlign4(sizeof(dtMeshHeader));
+	const int vertsSize = dtAlign4(sizeof(float)*3*header->vertCount);
+	const int polysSize = dtAlign4(sizeof(dtPoly)*header->polyCount);
+	const int linksSize = dtAlign4(sizeof(dtLink)*(header->maxLinkCount));
+	const int detailMeshesSize = dtAlign4(sizeof(dtPolyDetail)*header->detailMeshCount);
+	const int detailVertsSize = dtAlign4(sizeof(float)*3*header->detailVertCount);
+	const int detailTrisSize = dtAlign4(sizeof(unsigned char)*4*header->detailTriCount);
+	const int bvtreeSize = dtAlign4(sizeof(dtBVNode)*header->bvNodeCount);
+	const int offMeshLinksSize = dtAlign4(sizeof(dtOffMeshConnection)*header->offMeshConCount);
+	
+	unsigned char* d = data + headerSize;
+	tile->verts = dtGetThenAdvanceBufferPointer<float>(d, vertsSize);
+	tile->polys = dtGetThenAdvanceBufferPointer<dtPoly>(d, polysSize);
+	tile->links = dtGetThenAdvanceBufferPointer<dtLink>(d, linksSize);
+	tile->detailMeshes = dtGetThenAdvanceBufferPointer<dtPolyDetail>(d, detailMeshesSize);
+	tile->detailVerts = dtGetThenAdvanceBufferPointer<float>(d, detailVertsSize);
+	tile->detailTris = dtGetThenAdvanceBufferPointer<unsigned char>(d, detailTrisSize);
+	tile->bvTree = dtGetThenAdvanceBufferPointer<dtBVNode>(d, bvtreeSize);
+	tile->offMeshCons = dtGetThenAdvanceBufferPointer<dtOffMeshConnection>(d, offMeshLinksSize);
+
+	// If there are no items in the bvtree, reset the tree pointer.
+	if (!bvtreeSize)
+		tile->bvTree = 0;
+}
+
+/// Chains the slots that hold no tile into the free list in index order, as init leaves it.
+void dtNavMesh::linkFreeTiles()
+{
+	m_nextFree = 0;
+	for (int i = m_maxTiles-1; i >= 0; --i)
+	{
+		if (m_tiles[i].header)
+			continue;
+		m_tiles[i].next = m_nextFree;
+		m_nextFree = &m_tiles[i];
+	}
+}
+
+/// @par
+///
+/// Puts back tiles that an earlier mesh of the same params held, links and all: the tile data already carries them, so
+/// no link is built. The mesh must be empty. Nothing changes when a call fails.
+dtStatus dtNavMesh::restoreTiles(const dtTileRestore* tiles, int count)
+{
+	if (count < 0 || (count > 0 && !tiles))
+		return DT_FAILURE | DT_INVALID_PARAM;
+	for (int i = 0; i < m_maxTiles; ++i)
+		if (m_tiles[i].header)
+			return DT_FAILURE | DT_INVALID_PARAM;
+
+	// Check every entry before touching the mesh.
+	unsigned char* seen = (unsigned char*)dtAlloc(m_maxTiles ? m_maxTiles : 1, DT_ALLOC_TEMP);
+	if (!seen)
+		return DT_FAILURE | DT_OUT_OF_MEMORY;
+	memset(seen, 0, m_maxTiles ? m_maxTiles : 1);
+	dtStatus status = DT_SUCCESS;
+	for (int i = 0; i < count && dtStatusSucceed(status); ++i)
+	{
+		const dtTileRestore& r = tiles[i];
+		if (!r.data || r.dataSize < (int)sizeof(dtMeshHeader))
+		{
+			status = DT_FAILURE | DT_INVALID_PARAM;
+			break;
+		}
+		const dtMeshHeader* header = (const dtMeshHeader*)r.data;
+		if (header->magic != DT_NAVMESH_MAGIC)
+			status = DT_FAILURE | DT_WRONG_MAGIC;
+		else if (header->version != DT_NAVMESH_VERSION)
+			status = DT_FAILURE | DT_WRONG_VERSION;
+		else if (r.index >= (unsigned int)m_maxTiles || seen[r.index])
+			status = DT_FAILURE | DT_INVALID_PARAM;
+		else if (header->maxLinkCount > 0 && r.linksFreeList != DT_NULL_LINK && r.linksFreeList >= (unsigned int)header->maxLinkCount)
+			status = DT_FAILURE | DT_INVALID_PARAM;
+		else
+			seen[r.index] = 1;
+	}
+	dtFree(seen);
+	if (dtStatusFailed(status))
+		return status;
+
+	// Insert; a location given twice undoes everything done so far.
+	for (int i = 0; i < count; ++i)
+	{
+		const dtTileRestore& r = tiles[i];
+		dtMeshHeader* header = (dtMeshHeader*)r.data;
+		if (getTileAt(header->x, header->y, header->layer))
+		{
+			memset(m_posLookup, 0, sizeof(dtMeshTile*)*m_tileLutSize);
+			for (int j = 0; j < i; ++j)
+			{
+				dtMeshTile* done = &m_tiles[tiles[j].index];
+				memset(done, 0, sizeof(dtMeshTile));
+				done->salt = 1;
+			}
+			linkFreeTiles();
+			return DT_FAILURE | DT_ALREADY_OCCUPIED;
+		}
+		dtMeshTile* tile = &m_tiles[r.index];
+		patchTilePointers(tile, r.data);
+		tile->header = header;
+		tile->data = r.data;
+		tile->dataSize = r.dataSize;
+		tile->flags = r.flags;
+		tile->salt = r.salt;
+		tile->linksFreeList = r.linksFreeList;
+		const int h = computeTileHash(header->x, header->y, m_tileLutMask);
+		tile->next = m_posLookup[h];
+		m_posLookup[h] = tile;
+	}
+
+	linkFreeTiles();
+	return DT_SUCCESS;
+}
+
 /// @par
 ///
 /// The add operation will fail if the data is in the wrong format, the allocated tile
@@ -980,30 +1098,7 @@ dtStatus dtNavMesh::addTile(unsigned char* data, int dataSize, int flags,
 	tile->next = m_posLookup[h];
 	m_posLookup[h] = tile;
 	
-	// Patch header pointers.
-	const int headerSize = dtAlign4(sizeof(dtMeshHeader));
-	const int vertsSize = dtAlign4(sizeof(float)*3*header->vertCount);
-	const int polysSize = dtAlign4(sizeof(dtPoly)*header->polyCount);
-	const int linksSize = dtAlign4(sizeof(dtLink)*(header->maxLinkCount));
-	const int detailMeshesSize = dtAlign4(sizeof(dtPolyDetail)*header->detailMeshCount);
-	const int detailVertsSize = dtAlign4(sizeof(float)*3*header->detailVertCount);
-	const int detailTrisSize = dtAlign4(sizeof(unsigned char)*4*header->detailTriCount);
-	const int bvtreeSize = dtAlign4(sizeof(dtBVNode)*header->bvNodeCount);
-	const int offMeshLinksSize = dtAlign4(sizeof(dtOffMeshConnection)*header->offMeshConCount);
-	
-	unsigned char* d = data + headerSize;
-	tile->verts = dtGetThenAdvanceBufferPointer<float>(d, vertsSize);
-	tile->polys = dtGetThenAdvanceBufferPointer<dtPoly>(d, polysSize);
-	tile->links = dtGetThenAdvanceBufferPointer<dtLink>(d, linksSize);
-	tile->detailMeshes = dtGetThenAdvanceBufferPointer<dtPolyDetail>(d, detailMeshesSize);
-	tile->detailVerts = dtGetThenAdvanceBufferPointer<float>(d, detailVertsSize);
-	tile->detailTris = dtGetThenAdvanceBufferPointer<unsigned char>(d, detailTrisSize);
-	tile->bvTree = dtGetThenAdvanceBufferPointer<dtBVNode>(d, bvtreeSize);
-	tile->offMeshCons = dtGetThenAdvanceBufferPointer<dtOffMeshConnection>(d, offMeshLinksSize);
-
-	// If there are no items in the bvtree, reset the tree pointer.
-	if (!bvtreeSize)
-		tile->bvTree = 0;
+	patchTilePointers(tile, data);
 
 	// Build links freelist
 	tile->linksFreeList = 0;

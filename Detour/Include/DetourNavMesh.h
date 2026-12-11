@@ -276,6 +276,18 @@ struct dtMeshHeader
 	float bvQuantFactor;
 };
 
+/// One tile for dtNavMesh::restoreTiles. The data block is taken over as is (not copied).
+/// @ingroup detour
+struct dtTileRestore
+{
+	unsigned char* data;			///< The tile data, links included.
+	int dataSize;					///< Size of the data.
+	int flags;						///< Tile flags. (See: #dtTileFlags)
+	unsigned int index;				///< The tile's slot in the mesh.
+	unsigned int salt;				///< The slot's salt.
+	unsigned int linksFreeList;		///< Head of the tile's link free list.
+};
+
 /// Defines a navigation mesh tile.
 /// @ingroup detour
 struct dtMeshTile
@@ -366,6 +378,13 @@ public:
 	/// @return The status flags for the operation.
 	dtStatus addTile(unsigned char* data, int dataSize, int flags, dtTileRef lastRef, dtTileRef* result);
 	
+	/// Puts back tiles that were added and linked in a mesh of the same params: sets the tile pointers and the position
+	/// lookup, builds no links. The mesh must hold no tile. Fails without change on a bad header, slot or location.
+	///  @param[in]		tiles		The tiles, each with its slot, salt and link free list head.
+	///  @param[in]		count		Number of tiles.
+	/// @return The status flags for the operation.
+	dtStatus restoreTiles(const dtTileRestore* tiles, int count);
+
 	/// Removes the specified tile from the navigation mesh.
 	///  @param[in]		ref			The reference of the tile to remove.
 	///  @param[out]	data		Data associated with deleted tile.
@@ -606,6 +625,13 @@ public:
 	/// @}
 	
 private:
+
+	/// Sets a tile's section pointers into its data block.
+	void patchTilePointers(dtMeshTile* tile, unsigned char* data) const;
+
+	/// Rebuilds the free list from the slots that hold no tile.
+	void linkFreeTiles();
+
 	// Explicitly disabled copy constructor and copy assignment operator.
 	dtNavMesh(const dtNavMesh&);
 	dtNavMesh& operator=(const dtNavMesh&);
